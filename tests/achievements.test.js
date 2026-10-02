@@ -1206,6 +1206,15 @@ test('團隊搶劫準備階段的戰術耗材只能本次購買並結算',()=>{
   assert.match([grenadeUpdate.title,grenadeUpdate.summary,...grenadeUpdate.changes,grenadeUpdate.note].join('\n'),/手榴彈/);
   assert.doesNotMatch(source,/setName\('戰術耗材'\)/);
 });
+
+test('歐印直接使用完整金庫餘額且不套用舊版下注上限',()=>{
+  assert.doesNotMatch(source,/\bMAX_BET\b/);
+  const resolver=source.match(/function resolveAllInBet\(g,u\) \{[\s\S]+?\n\}/)?.[0]||'';
+  assert.match(resolver,/const fullBalance=balance\(g,u\)/);
+  assert.match(resolver,/return fullBalance/);
+  assert.doesNotMatch(resolver,/Math\.min|MAX_BET|上限/);
+  assert.match(source,/const bet=allIn\?resolveAllInBet\(g,u\):entered/);
+});
 test('團隊搶劫準備面板只有五排且保留所有按鈕',()=>{
   const lobbySource=source.match(/function heistLobbyRows\(token,heist\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(lobbySource);

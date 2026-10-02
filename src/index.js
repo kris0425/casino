@@ -7212,12 +7212,17 @@ function validBet(g, u, bet) {
   if (!Number.isFinite(bet) || bet < MIN_BET) throw new Error(`下注至少需要 ${MIN_BET.toLocaleString()} 金幣`);
   if (balance(g, u) < bet) throw new Error('金幣不足');
 }
+function resolveAllInBet(g,u) {
+  const fullBalance=balance(g,u);
+  if(!Number.isSafeInteger(fullBalance)||fullBalance<1) throw new Error('目前沒有可供歐印的有效金幣');
+  return fullBalance;
+}
 function resolveBet(i,g,u) {
   const allIn=i.options.getBoolean('歐印')===true;
   const entered=i.options.getInteger('下注');
   if(allIn&&entered!==null) throw new Error('「下注」與「歐印」只能選擇其中一種');
   if(!allIn&&entered===null) throw new Error('請輸入「下注」金額，或將「歐印」設為是');
-  const bet=allIn?balance(g,u):entered;
+  const bet=allIn?resolveAllInBet(g,u):entered;
   validBet(g,u,bet);
   return bet;
 }
