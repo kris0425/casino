@@ -1,3 +1,4 @@
+import { createStockMarket, gameStocks } from './stock-market.js';
 import 'dotenv/config';
 import {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, ChannelType,
@@ -470,6 +471,7 @@ if (!TOKEN || !CLIENT_ID) throw new Error('請在 .env 設定 DISCORD_TOKEN 與 
 
 mkdirSync('data', { recursive: true });
 const db = new DatabaseSync('data/casino.sqlite');
+const stockMarket=createStockMarket(db,changeBalanceUnlocked);
 db.exec(`
   PRAGMA journal_mode=WAL;
   CREATE TABLE IF NOT EXISTS wallets (
@@ -2123,7 +2125,7 @@ function loanCreditProfile(g,u,currentDebt=0) {
   const wallet=balance(g,u),netWallet=Math.max(0,wallet-currentDebt);
   const owned=assetsOf(g,u);
   const assetValue=owned.reduce((sum,row)=>sum+(assetCatalog[row.asset_id]?.price||0)*row.quantity,0);
-  const earned=db.prepare("SELECT COALESCE(SUM(delta),0) AS total FROM ledger WHERE guild_id=? AND user_id=? AND delta>0 AND kind NOT IN ('loan','admin_adjust','asset_trade','market_sale','wager_return')")
+  const earned=db.prepare("SELECT COALESCE(SUM(delta),0) AS total FROM ledger WHERE guild_id=? AND user_id=? AND delta>0 AND kind NOT IN ('loan','admin_adjust','asset_trade','market_sale','stock_sell','wager_return')")
     .get(g,u).total||0;
   const repaid=Math.abs(db.prepare("SELECT COALESCE(SUM(delta),0) AS total FROM ledger WHERE guild_id=? AND user_id=? AND delta<0 AND kind='repayment'")
     .get(g,u).total||0);
@@ -8361,7 +8363,7 @@ const commandHelpCategories={
   account:{label:'👤 玩家與經濟',description:'玩家中心、轉帳、銀行與日常',commands:['玩家','轉帳','銀行','日常']},
   shop:{label:'🛒 商城與背包',description:'集中購買、查看及使用補給品',commands:['補給']},
   pets:{label:'🐾 寵物與陪伴',description:'寵物商店及同行夥伴管理',commands:['寵物']},
-  assets:{label:'🏎️ 資產與交易',description:'房產、航空與交通事業、載具、改裝、展示、匿名黑市拍賣與賞金追捕',commands:['資產商城','我的資產','藏身處','交通事業','汽車盲盒','汽車盲盒內容','車庫','改裝','停機坪','碼頭','資產交易','批量出售','回收廠','黑市拍賣','賞金獵人']},
+  assets:{label:'🏎️ 資產與交易',description:'房產、航空與交通事業、載具、改裝、展示、匿名黑市拍賣與賞金追捕',commands:['資產商城','我的資產','藏身處','交通事業','汽車盲盒','汽車盲盒內容','車庫','改裝','停機坪','碼頭','資產交易','批量出售','投資','回收廠','黑市拍賣','賞金獵人']},
   heist:{label:'🚓 團隊與小黑屋',description:'隊伍搶劫、情報、入獄即時選擇與救援',commands:['隊伍','團隊搶銀行','銀行情報','減刑','救援同伴']},
   admin:{label:'🛡️ 管理員與系統',description:'玩法入口及限管理員使用的維護指令',commands:['玩法','造型後台','搶劫公告頻道','單人搶劫機率','稱號設定','資產調整','批量刪除資產','金幣調整','管理員入金','帳務紀錄','經濟監控']}
 };
@@ -8550,7 +8552,18 @@ const playerTitleChoices=[
   {name:'📸 Hao 御用攝影師｜隱藏',value:'hao_photographer'},{name:'🧹 小黑屋管家｜隱藏',value:'jail_keeper'},
   {name:'❌ 取消目前稱號',value:'clear'}
 ];
+function stockOrderOptions(command) {
+  return command
+    .addStringOption(option=>option.setName('股票').setDescription('選擇虛擬股票').setRequired(true)
+      .addChoices(...gameStocks.map(stock=>({name:`${stock.id}｜${stock.name}`,value:stock.id}))))
+    .addIntegerOption(option=>option.setName('股數').setDescription('輸入 1–1,000 股').setRequired(true).setMinValue(1).setMaxValue(1000));
+}
 const commands = [
+  new SlashCommandBuilder().setName('投資').setDescription('使用遊戲金幣交易三檔虛擬股票')
+    .addSubcommand(s=>s.setName('行情').setDescription('查看虛擬股價、指數時間與交易狀態'))
+    .addSubcommand(s=>s.setName('持股').setDescription('查看自己的股數、成本與估算市值'))
+    .addSubcommand(s=>stockOrderOptions(s.setName('買入').setDescription('按目前虛擬行情買入')))
+    .addSubcommand(s=>stockOrderOptions(s.setName('賣出').setDescription('按目前虛擬行情賣出'))),
   new SlashCommandBuilder().setName('玩家').setDescription('統一查看金庫、資料、生涯、成就、造型、網頁遊戲與稱號')
     .addSubcommand(s=>s.setName('金庫').setDescription('查看自己或其他玩家的金幣').addUserOption(o=>o.setName('玩家').setDescription('預設為自己')))
     .addSubcommand(s=>s.setName('資料').setDescription('查看類似 Tatsu 的玩家資料卡').addUserOption(o=>o.setName('玩家').setDescription('預設為自己')))
@@ -10998,6 +11011,33 @@ async function handleInteraction(i) {
         embed.setImage(`attachment://${imageName}`);
       }
       return i.reply(payload);
+    }
+    if(i.commandName==='投資') {
+      const action=i.options.getSubcommand();
+      await i.deferReply({ephemeral:true});
+      if(action==='行情'||action==='持股') {
+        const {quote,prices,tradable,sessionOpen}=await stockMarket.market();
+        const status=tradable?'可交易':sessionOpen?'等待今日有效行情':'休市';
+        const quoteStatus=quote?`加權指數：${quote.last_index.toLocaleString('zh-TW')}｜資料 <t:${Math.floor(quote.quoted_at/1000)}:R>`:'尚無可用指數資料';
+        const positions=new Map(stockMarket.holdings(g,u).map(row=>[row.stock_id,row]));
+        const rows=gameStocks.flatMap(stock=>{
+          const label=`**${stock.id}｜${stock.name}**`;
+          const price=prices[stock.id],owned=positions.get(stock.id);
+          if(action==='行情') return [`${label}｜${stock.sector}｜敏感度 ${stock.sensitivity} 倍｜${price===null?'等待報價':fmt(price)+'/股'}`];
+          if(!owned) return [];
+          return [`${label}｜${owned.quantity} 股｜總成本 ${fmt(owned.total_cost)}${price===null?'':`｜估算市值 ${fmt(price*owned.quantity)}`}`];
+        });
+        return i.editReply([`**虛擬股市｜${status}**`,quoteStatus,...(rows.length?rows:['目前沒有持股。']),'遊戲金幣交易｜每筆手續費 0.5%（以整枚金幣進位）'].join('\n'));
+      }
+      const stockId=i.options.getString('股票',true),quantity=i.options.getInteger('股數',true);
+      const result=await stockMarket.trade({interactionId:i.id,guildId:g,userId:u,stockId,side:action==='買入'?'buy':'sell',quantity});
+      const stock=gameStocks.find(entry=>entry.id===stockId);
+      return i.editReply([
+        `**${action}成交｜${stock.name}**`,
+        `${quantity} 股 × ${fmt(result.unit_price)}｜手續費 ${fmt(result.fee)}`,
+        `${action==='買入'?'支付':'入帳'} ${fmt(result.amount)}｜金庫 ${fmt(result.balance_after)}`,
+        ...(result.realized===null?[]:[`已實現損益：${result.realized<0?'−':'+'}${fmt(Math.abs(result.realized))}`])
+      ].join('\n'));
     }
     if(i.commandName==='我的資產') {
       const target=i.options.getUser('玩家')||i.user,rows=assetBonusRows(g,target.id);
