@@ -24,7 +24,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS update_broadcasts (
 try { db.exec('ALTER TABLE update_broadcasts ADD COLUMN message_id TEXT'); } catch {}
 
 const rest=new REST({version:'10'}).setToken(token);
-const guildIds=defaultGuildId
+const target=update.target;
+if(target && (!/^\d{17,20}$/.test(target.guildId) || !/^\d{17,20}$/.test(target.channelId) || !target.roleName?.trim())) {
+  throw new Error('指定公告必須包含有效的伺服器、頻道與身分組名稱');
+}
+const guildIds=target ? [target.guildId] : defaultGuildId
   ? [defaultGuildId]
   : (await rest.get(Routes.userGuilds())).map(guild=>guild.id);
 
@@ -35,12 +39,13 @@ let sent=0,skipped=0;
 for(const guildId of guildIds) {
   const channels=await rest.get(Routes.guildChannels(guildId));
   const textChannels=channels.filter(channel=>[ChannelType.GuildText,ChannelType.GuildAnnouncement].includes(channel.type));
-  const targets=requestedNames.map(name=>
+  const targets=target ? textChannels.filter(channel=>channel.id===target.channelId) : requestedNames.map(name=>
     textChannels.find(channel=>channel.name===name)
     ?? textChannels.find(channel=>channel.name.includes(name))
   ).filter(Boolean);
   const uniqueTargets=[...new Map(targets.map(channel=>[channel.id,channel])).values()];
   if(!uniqueTargets.length) {
+    if(target) throw new Error('找不到指定的公告頻道');
     console.warn(`guild=${guildId} 找不到頻道：${requestedNames.join('、')}`);
     console.warn(`可用文字頻道：${channels.filter(channel=>[ChannelType.GuildText,ChannelType.GuildAnnouncement].includes(channel.type)).map(channel=>`#${channel.name}(${channel.id})`).join('、')}`);
     continue;
@@ -59,7 +64,16 @@ for(const guildId of guildIds) {
       ...update.changes.map(change=>`• ${change}`),
       update.note?`\\n**備註**\\n${update.note}`:''
     ].filter(Boolean).join('\n').slice(0,4096);
+    let roleMention={};
+    if(target) {
+      const roles=await rest.get(Routes.guildRoles(guildId));
+      const matches=roles.filter(role=>role.name===target.roleName && role.id!==guildId);
+      if(matches.length!==1) throw new Error('找不到唯一符合名稱的公告身分組');
+      const [role]=matches;
+      roleMention={content:`<@&${role.id}>`,allowed_mentions:{parse:[],roles:[role.id]}};
+    }
     const message=await rest.post(Routes.channelMessages(channel.id),{body:{
+      ...roleMention,
       embeds:[{
         color:0xD4AF37,
         title:`📢 ${update.title}`,
@@ -72,7 +86,7 @@ for(const guildId of guildIds) {
         timestamp:new Date().toISOString()
       }]
     }});
-    if(channel.type===ChannelType.GuildAnnouncement) {
+    if(!target && channel.type===ChannelType.GuildAnnouncement) {
       try { await rest.post(Routes.channelMessageCrosspost(channel.id,message.id)); }
       catch(error) { console.warn(`公告交叉發布失敗 channel=${channel.id}: ${error.message}`); }
     }
