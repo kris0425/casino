@@ -8878,9 +8878,11 @@ async function handleInteraction(i) {
       entries=entries.filter(([assetId])=>owned.has(assetId));
     }
     if(['批量出售','批量刪除資產'].includes(i.commandName)) {
-      const selling=i.commandName==='批量出售',target=selling?i.user:i.options.getUser('玩家');
-      if(!i.guildId||!target||(!selling&&!i.memberPermissions?.has(PermissionFlagsBits.Administrator))) return i.respond([]);
-      const owned=new Set(assetsOf(i.guildId,target.id).map(row=>row.asset_id));
+      const selling=i.commandName==='批量出售';
+      // Autocomplete includes the selected user ID, but may omit resolved users.
+      const targetId=selling?i.user.id:i.options.get('玩家')?.value;
+      if(!i.guildId||!targetId||(!selling&&!i.memberPermissions?.has(PermissionFlagsBits.Administrator))) return i.respond([]);
+      const owned=new Set(assetsOf(i.guildId,targetId).map(row=>row.asset_id));
       const selected=batchAssetSlots.map(slot=>`資產${slot}`).filter(name=>name!==focused.name).map(name=>i.options.getString(name));
       entries=entries.filter(([assetId,asset])=>owned.has(assetId)&&!selected.includes(assetId)&&(!selling||!asset.nonTransferable));
     }
