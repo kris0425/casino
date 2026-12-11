@@ -395,6 +395,8 @@ const burglaryLobbies=new Map();
 const dragonGateGames=new Map();
 const mahjongRooms=new Map();
 const assetTradeOffers=new Map();
+const batchAssetRemovalOffers=new Map();
+const batchAssetSlots=[1,2,3,4,5];
 const assetPurchaseOffers=new Map();
 const vehicleRecycleOffers=new Map();
 const assetShopSessions=new Map();
@@ -5314,6 +5316,55 @@ function grantAssetPrize(g,u,assetId,quantity=1,reason='活動獎勵') {
     return {asset,buffId};
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
+function batchAssetOptions(command) {
+  for(const slot of batchAssetSlots) {
+    command.addStringOption(option=>option.setName(`資產${slot}`).setDescription('搜尋玩家持有的資產').setRequired(slot===1).setAutocomplete(true));
+  }
+  for(const slot of batchAssetSlots) {
+    command.addIntegerOption(option=>option.setName(`數量${slot}`).setDescription(`資產 ${slot} 的數量，預設為 1`).setMinValue(1).setMaxValue(100));
+  }
+  return command;
+}
+function selectedBatchAssets(options) {
+  const items=new Map();
+  for(const slot of batchAssetSlots) {
+    const assetId=options.getString(`資產${slot}`),quantity=options.getInteger(`數量${slot}`);
+    if(!assetId) {
+      if(quantity!==null) throw new Error(`請選擇資產 ${slot}`);
+      continue;
+    }
+    if(!Object.hasOwn(assetCatalog,assetId)) throw new Error('請從搜尋結果選擇資產');
+    if(items.has(assetId)) throw new Error('每項資產只能選一次，請直接填寫總數量');
+    items.set(assetId,quantity??1);
+  }
+  return Array.from(items,([assetId,quantity])=>({assetId,quantity}));
+}
+function batchAssetDescription(items) {
+  return items.map(({assetId,quantity})=>`• ${assetCatalog[assetId].name} × ${quantity}`).join('\n');
+}
+function validateBatchAssets(g,userId,items,{transfer=false}={}) {
+  for(const {assetId,quantity} of items) {
+    const asset=assetCatalog[assetId],owned=assetQuantity(g,userId,assetId);
+    if(transfer&&asset.nonTransferable) throw new Error(`${asset.name} 是系統配給資產，不能交易`);
+    if(owned<quantity) throw new Error(`${asset.name} 持有數量不足，目前只有 ${owned}`);
+  }
+}
+function removeBatchAssets(g,targetId,items,actorId,reason) {
+  ensureWallet(g,targetId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    validateBatchAssets(g,targetId,items);
+    const current=db.prepare('SELECT balance FROM wallets WHERE guild_id=? AND user_id=?').get(g,targetId).balance;
+    const record=db.prepare('INSERT INTO ledger(guild_id,user_id,delta,balance_after,kind,actor_id,reason) VALUES(?,?,?,?,?,?,?)');
+    for(const {assetId,quantity} of items) {
+      const remaining=assetQuantity(g,targetId,assetId)-quantity;
+      if(remaining>0) setAssetQuantity(g,targetId,assetId,remaining);
+      else removeAsset(g,targetId,assetId);
+      record.run(g,targetId,0,current,'admin_asset_remove',actorId,`${reason}｜${assetCatalog[assetId].name} x${quantity}`);
+    }
+    db.exec('COMMIT');
+  } catch(error) { db.exec('ROLLBACK'); throw error; }
+}
 function adminAdjustAsset(g,targetId,assetId,quantity,action,actorId,reason) {
   const asset=assetCatalog[assetId];
   if(!asset) throw new Error('找不到指定的資產');
@@ -5364,25 +5415,26 @@ function recycleVehicleAsset(g,u,assetId,quantity) {
     return {asset,quantity,remaining,reward,next};
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
-function completeAssetTrade(g,sellerId,buyerId,assetId,quantity,price) {
-  if(assetCatalog[assetId]?.nonTransferable) throw new Error(`${assetCatalog[assetId].name} 是系統配給資產，不能交易`);
+function completeAssetTrade(g,sellerId,buyerId,items,price) {
   ensureWallet(g,sellerId); ensureWallet(g,buyerId);
   db.exec('BEGIN IMMEDIATE');
   try {
-    const owned=assetQuantity(g,sellerId,assetId);
-    if(owned<quantity) throw new Error('賣方持有的資產數量不足，交易已取消');
+    validateBatchAssets(g,sellerId,items,{transfer:true});
     const buyerBalance=db.prepare('SELECT balance FROM wallets WHERE guild_id=? AND user_id=?').get(g,buyerId).balance;
     if(buyerBalance<price) throw new Error('買方金幣不足，交易無法完成');
     const sellerBalance=db.prepare('SELECT balance FROM wallets WHERE guild_id=? AND user_id=?').get(g,sellerId).balance;
     db.prepare('UPDATE wallets SET balance=balance-?,updated_at=CURRENT_TIMESTAMP WHERE guild_id=? AND user_id=?').run(price,g,buyerId);
     db.prepare('UPDATE wallets SET balance=balance+?,updated_at=CURRENT_TIMESTAMP WHERE guild_id=? AND user_id=?').run(price,g,sellerId);
-    setAssetQuantity(g,sellerId,assetId,owned-quantity);
-    addAssetQuantity(g,buyerId,assetId,quantity);
-    db.prepare('INSERT INTO ledger(guild_id,user_id,delta,balance_after,kind,actor_id,reason) VALUES(?,?,?,?,?,?,?)').run(g,buyerId,-price,buyerBalance-price,'asset_trade',sellerId,`向玩家購買 ${assetCatalog[assetId].name} x${quantity}`);
-    db.prepare('INSERT INTO ledger(guild_id,user_id,delta,balance_after,kind,actor_id,reason) VALUES(?,?,?,?,?,?,?)').run(g,sellerId,price,sellerBalance+price,'asset_trade',buyerId,`出售 ${assetCatalog[assetId].name} x${quantity}`);
-    const sellerRemaining=owned-quantity;
-    if(sellerRemaining<=0) db.prepare('DELETE FROM asset_bonuses WHERE guild_id=? AND user_id=? AND asset_id=?').run(g,sellerId,assetId);
-    ensureAssetBuff(g,buyerId,assetId);
+    for(const {assetId,quantity} of items) {
+      const remaining=assetQuantity(g,sellerId,assetId)-quantity;
+      setAssetQuantity(g,sellerId,assetId,remaining);
+      addAssetQuantity(g,buyerId,assetId,quantity);
+      if(remaining===0) db.prepare('DELETE FROM asset_bonuses WHERE guild_id=? AND user_id=? AND asset_id=?').run(g,sellerId,assetId);
+      ensureAssetBuff(g,buyerId,assetId);
+    }
+    const tradeAssets=items.map(({assetId,quantity})=>`${assetCatalog[assetId].name} x${quantity}`).join('、');
+    db.prepare('INSERT INTO ledger(guild_id,user_id,delta,balance_after,kind,actor_id,reason) VALUES(?,?,?,?,?,?,?)').run(g,buyerId,-price,buyerBalance-price,'asset_trade',sellerId,`向玩家購買 ${tradeAssets}`);
+    db.prepare('INSERT INTO ledger(guild_id,user_id,delta,balance_after,kind,actor_id,reason) VALUES(?,?,?,?,?,?,?)').run(g,sellerId,price,sellerBalance+price,'asset_trade',buyerId,`出售 ${tradeAssets}`);
     db.exec('COMMIT');
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
@@ -8309,9 +8361,9 @@ const commandHelpCategories={
   account:{label:'👤 玩家與經濟',description:'玩家中心、轉帳、銀行與日常',commands:['玩家','轉帳','銀行','日常']},
   shop:{label:'🛒 商城與背包',description:'集中購買、查看及使用補給品',commands:['補給']},
   pets:{label:'🐾 寵物與陪伴',description:'寵物商店及同行夥伴管理',commands:['寵物']},
-  assets:{label:'🏎️ 資產與交易',description:'房產、航空與交通事業、載具、改裝、展示、匿名黑市拍賣與賞金追捕',commands:['資產商城','我的資產','藏身處','交通事業','汽車盲盒','汽車盲盒內容','車庫','改裝','停機坪','碼頭','資產交易','回收廠','黑市拍賣','賞金獵人']},
+  assets:{label:'🏎️ 資產與交易',description:'房產、航空與交通事業、載具、改裝、展示、匿名黑市拍賣與賞金追捕',commands:['資產商城','我的資產','藏身處','交通事業','汽車盲盒','汽車盲盒內容','車庫','改裝','停機坪','碼頭','資產交易','批量出售','回收廠','黑市拍賣','賞金獵人']},
   heist:{label:'🚓 團隊與小黑屋',description:'隊伍搶劫、情報、入獄即時選擇與救援',commands:['隊伍','團隊搶銀行','銀行情報','減刑','救援同伴']},
-  admin:{label:'🛡️ 管理員與系統',description:'玩法入口及限管理員使用的維護指令',commands:['玩法','造型後台','搶劫公告頻道','單人搶劫機率','稱號設定','資產調整','金幣調整','管理員入金','帳務紀錄','經濟監控']}
+  admin:{label:'🛡️ 管理員與系統',description:'玩法入口及限管理員使用的維護指令',commands:['玩法','造型後台','搶劫公告頻道','單人搶劫機率','稱號設定','資產調整','批量刪除資產','金幣調整','管理員入金','帳務紀錄','經濟監控']}
 };
 const detailedHelpCommandKeys={玩法:'overview',玩家:'playerHub',日常:'dailyHub',補給:'supplyHub',寵物:'pets',團隊搶銀行:'heist',賺錢:'money',轉帳:'transfers',交通事業:'assets',藏身處:'hideout'};
 function commandHelpCategoryRow(selected='casino') {
@@ -8555,6 +8607,9 @@ const commands = [
     .addStringOption(o=>o.setName('資產').setDescription('輸入名稱搜尋要出售的資產').setRequired(true).setAutocomplete(true))
     .addIntegerOption(o=>o.setName('數量').setDescription('下拉選擇出售數量').setRequired(true).setMinValue(1).setMaxValue(10).addChoices(...integerChoiceOptions(10)))
     .addIntegerOption(o=>o.setName('價格').setDescription('從建議下拉選擇或輸入整筆交易價格').setRequired(true).setMinValue(1).setMaxValue(100000000).setAutocomplete(true)),
+  batchAssetOptions(new SlashCommandBuilder().setName('批量出售').setDescription('將多項資產以整筆價格出售給指定玩家')
+    .addUserOption(option=>option.setName('買家').setDescription('收到交易邀請的玩家').setRequired(true))
+    .addIntegerOption(option=>option.setName('價格').setDescription('整筆交易價格').setRequired(true).setMinValue(1).setMaxValue(100000000))),
   new SlashCommandBuilder().setName('黑市拍賣').setDescription('匿名刊登、密封出價與警方監控下的玩家資產拍賣')
     .addSubcommand(s=>s.setName('刊登').setDescription('匿名刊登自己的資產，設定最低競標額與隱藏保留價')
       .addStringOption(o=>o.setName('資產').setDescription('輸入名稱搜尋要刊登的資產').setRequired(true).setAutocomplete(true))
@@ -8638,6 +8693,9 @@ const commands = [
     .addStringOption(o=>o.setName('資產').setDescription('輸入名稱搜尋資產').setRequired(true).setAutocomplete(true))
     .addIntegerOption(o=>o.setName('數量').setDescription('從建議下拉選擇或輸入調整數量').setRequired(true).setMinValue(1).setMaxValue(100).setAutocomplete(true))
     .addStringOption(o=>o.setName('原因').setDescription('管理紀錄原因').setRequired(true).setMaxLength(200)),
+  batchAssetOptions(new SlashCommandBuilder().setName('批量刪除資產').setDescription('管理員確認後一次刪除多項玩家資產').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addUserOption(option=>option.setName('玩家').setDescription('目標玩家').setRequired(true))
+    .addStringOption(option=>option.setName('原因').setDescription('管理紀錄原因').setRequired(true).setMaxLength(200))),
   new SlashCommandBuilder().setName('金幣調整').setDescription('管理員增加或扣除玩家金幣').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addUserOption(o=>o.setName('玩家').setDescription('目標玩家').setRequired(true)).addIntegerOption(o=>o.setName('數量').setDescription('從建議下拉選擇或輸入正負數量').setRequired(true).setAutocomplete(true)).addStringOption(o=>o.setName('原因').setDescription('帳務紀錄原因').setRequired(true)),
   new SlashCommandBuilder().setName('管理員入金').setDescription('管理員手動分配金幣至賭場中央寶庫').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addIntegerOption(o=>o.setName('數量').setDescription('要存入賭場中央寶庫的金幣數量').setRequired(true).setMinValue(1))
@@ -8813,11 +8871,18 @@ async function handleInteraction(i) {
         .slice(0,25)
         .map(value=>({name:`${value<0?'扣除':'選擇'} ${Math.abs(value).toLocaleString('zh-TW')}`,value})));
     }
-    if(!['資產交易','黑市拍賣','回收廠','車庫','改裝','停機坪','碼頭','資產調整'].includes(i.commandName)) return i.respond([]);
+    if(!['資產交易','黑市拍賣','回收廠','車庫','改裝','停機坪','碼頭','資產調整','批量出售','批量刪除資產'].includes(i.commandName)) return i.respond([]);
     let entries=Object.entries(assetCatalog);
     if(['資產交易','黑市拍賣'].includes(i.commandName)&&i.guildId) {
       const owned=new Set(assetsOf(i.guildId,i.user.id).map(row=>row.asset_id));
       entries=entries.filter(([assetId])=>owned.has(assetId));
+    }
+    if(['批量出售','批量刪除資產'].includes(i.commandName)) {
+      const selling=i.commandName==='批量出售',target=selling?i.user:i.options.getUser('玩家');
+      if(!i.guildId||!target||(!selling&&!i.memberPermissions?.has(PermissionFlagsBits.Administrator))) return i.respond([]);
+      const owned=new Set(assetsOf(i.guildId,target.id).map(row=>row.asset_id));
+      const selected=batchAssetSlots.map(slot=>`資產${slot}`).filter(name=>name!==focused.name).map(name=>i.options.getString(name));
+      entries=entries.filter(([assetId,asset])=>owned.has(assetId)&&!selected.includes(assetId)&&(!selling||!asset.nonTransferable));
     }
     if(i.commandName==='回收廠'&&i.guildId) {
       const owned=new Set(assetsOf(i.guildId,i.user.id).map(row=>row.asset_id));
@@ -9429,6 +9494,19 @@ async function handleInteraction(i) {
       return i.reply({content:`⚠️ 回收失敗：${error.message}`,ephemeral:true});
     }
   }
+  if(i.isButton()&&i.customId.startsWith('batch_asset_remove:')&&i.guildId) {
+    const [,token,action]=i.customId.split(':'),offer=batchAssetRemovalOffers.get(token);
+    if(!offer||offer.guildId!==i.guildId) return i.reply({content:'這筆刪除確認已失效。',ephemeral:true});
+    if(i.user.id!==offer.actorId||!i.memberPermissions?.has(PermissionFlagsBits.Administrator)) return i.reply({content:'只有提出這筆操作的管理員可以確認。',ephemeral:true});
+    batchAssetRemovalOffers.delete(token);
+    if(action==='cancel') return i.update({content:'已取消批量刪除。',embeds:[],components:[]});
+    try {
+      removeBatchAssets(i.guildId,offer.targetId,offer.items,offer.actorId,offer.reason);
+      return i.update({content:`已刪除 <@${offer.targetId}> 的資產，並寫入帳務紀錄。\n${batchAssetDescription(offer.items)}`,embeds:[],components:[],allowedMentions:{parse:[]}});
+    } catch(error) {
+      return i.update({content:`批量刪除失敗：${error.message}`,embeds:[],components:[]});
+    }
+  }
   if(i.isButton() && i.customId.startsWith('asset_trade_') && i.guildId) {
     const [action,token]=i.customId.split(':'),offer=assetTradeOffers.get(token);
     if(!offer||offer.guildId!==i.guildId) return i.reply({content:'⚠️ 這筆資產交易已經失效。',ephemeral:true});
@@ -9440,9 +9518,9 @@ async function handleInteraction(i) {
     }
     if(i.user.id!==offer.buyerId) return i.reply({content:'⚠️ 只有指定買家能接受交易。',ephemeral:true});
     try {
-      completeAssetTrade(i.guildId,offer.sellerId,offer.buyerId,offer.assetId,offer.quantity,offer.price);
+      completeAssetTrade(i.guildId,offer.sellerId,offer.buyerId,offer.items,offer.price);
       assetTradeOffers.delete(token);
-      return i.update({embeds:[new EmbedBuilder().setColor(0x35C46A).setTitle('🤝 資產交易完成').setDescription(`買家：<@${offer.buyerId}>\n賣家：<@${offer.sellerId}>\n資產：**${assetCatalog[offer.assetId].name} × ${offer.quantity}**\n成交價格：**${fmt(offer.price)}**\n\n金幣與資產已同步轉移。`)],components:[]});
+      return i.update({embeds:[new EmbedBuilder().setColor(0x35C46A).setTitle('🤝 資產交易完成').setDescription(`買家：<@${offer.buyerId}>\n賣家：<@${offer.sellerId}>\n資產：\n${batchAssetDescription(offer.items)}\n成交價格：**${fmt(offer.price)}**\n\n金幣與資產已同步轉移。`)],components:[]});
     } catch(e) {
       assetTradeOffers.delete(token);
       return i.update({embeds:[new EmbedBuilder().setColor(0xD94A4A).setTitle('⚠️ 資產交易失敗').setDescription(e.message)],components:[]});
@@ -11003,20 +11081,21 @@ async function handleInteraction(i) {
       const color=isHangar?0x00ACC1:isMarina?0x0277BD:0x3949AB;
       return i.reply({embeds:[new EmbedBuilder().setColor(color).setTitle(title).setDescription(`${list}\n\n資產總值：**${fmt(totalValue)}**\n${bonuses}\n\n使用 \`/${i.commandName} 展示:\` 可查看單項完整資料${isHangar||isMarina?'。':'與圖片。'}`)]});
     }
-    if(i.commandName==='資產交易') {
-      const buyer=i.options.getUser('買家',true),assetId=i.options.getString('資產',true),quantity=i.options.getInteger('數量',true),price=i.options.getInteger('價格',true);
-      if(!assetCatalog[assetId]) throw new Error('找不到這項資產，請從搜尋建議中選擇');
-      if(assetCatalog[assetId].nonTransferable) throw new Error(`${assetCatalog[assetId].name} 是系統配給資產，不能交易`);
+    if(['資產交易','批量出售'].includes(i.commandName)) {
+      const buyer=i.options.getUser('買家',true),price=i.options.getInteger('價格',true);
+      const items=i.commandName==='批量出售'?selectedBatchAssets(i.options):[{
+        assetId:i.options.getString('資產',true),quantity:i.options.getInteger('數量',true)
+      }];
+      if(items.some(({assetId})=>!Object.hasOwn(assetCatalog,assetId))) throw new Error('請從搜尋結果選擇資產');
       if(buyer.id===u||buyer.bot) throw new Error('請指定另一位真人玩家作為買家');
-      const owned=assetQuantity(g,u,assetId);
-      if(owned<quantity) throw new Error(`你持有的 ${assetCatalog[assetId].name} 數量不足，目前只有 ${owned}`);
-      const token=Math.random().toString(36).slice(2,10),offer={guildId:g,sellerId:u,buyerId:buyer.id,assetId,quantity,price};
+      validateBatchAssets(g,u,items,{transfer:true});
+      const token=Math.random().toString(36).slice(2,10),offer={guildId:g,sellerId:u,buyerId:buyer.id,items,price};
       assetTradeOffers.set(token,offer); setTimeout(()=>assetTradeOffers.delete(token),5*60*1000);
       const row=new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`asset_trade_accept:${token}`).setLabel('接受並付款').setEmoji('✅').setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId(`asset_trade_decline:${token}`).setLabel('拒絕交易').setEmoji('❌').setStyle(ButtonStyle.Danger)
       );
-      return i.reply({content:`${buyer}`,embeds:[new EmbedBuilder().setColor(0xF5B942).setTitle('🤝 玩家資產交易邀請').setDescription(`賣家：${i.user}\n買家：${buyer}\n資產：**${assetCatalog[assetId].name} × ${quantity}**\n交易價格：**${fmt(price)}**\n\n買家接受時系統才會再次確認餘額與持有數量，並同步完成轉移。邀請 **5 分鐘**後失效。`)],components:[row]});
+      return i.reply({content:`${buyer}`,embeds:[new EmbedBuilder().setColor(0xF5B942).setTitle('🤝 玩家資產交易邀請').setDescription(`賣家：${i.user}\n買家：${buyer}\n資產：\n${batchAssetDescription(items)}\n交易價格：**${fmt(price)}**\n\n買家接受時系統才會再次確認餘額與持有數量，並同步完成轉移。邀請 **5 分鐘**後失效。`)],components:[row]});
     }
     if(i.commandName==='黑市拍賣') {
       const action=i.options.getSubcommand();
@@ -11304,6 +11383,20 @@ async function handleInteraction(i) {
       if(!profileTitles[title]) throw new Error('未知的特殊稱號');
       db.prepare('INSERT INTO player_profiles(guild_id,user_id,title) VALUES(?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET title=excluded.title,updated_at=CURRENT_TIMESTAMP').run(g,target.id,title);
       return i.reply(`✅ 已將 ${target} 的特殊稱號設定為 **${profileTitles[title]}**。`);
+    }
+    if(i.commandName==='批量刪除資產') {
+      if(!i.memberPermissions?.has(PermissionFlagsBits.Administrator)) throw new Error('只有管理員可以使用');
+      const target=i.options.getUser('玩家',true),reason=i.options.getString('原因',true).trim(),items=selectedBatchAssets(i.options);
+      if(!reason) throw new Error('請填寫刪除原因');
+      validateBatchAssets(g,target.id,items);
+      const token=randomUUID(),offer={guildId:g,targetId:target.id,actorId:u,items,reason};
+      batchAssetRemovalOffers.set(token,offer);
+      setTimeout(()=>batchAssetRemovalOffers.delete(token),5*60*1000).unref();
+      const row=new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`batch_asset_remove:${token}:confirm`).setLabel('確認刪除').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId(`batch_asset_remove:${token}:cancel`).setLabel('取消').setStyle(ButtonStyle.Secondary)
+      );
+      return i.reply({content:`確認刪除 <@${target.id}> 的以下資產？\n${batchAssetDescription(items)}\n原因：${reason}\n此確認在 5 分鐘後失效。`,components:[row],ephemeral:true,allowedMentions:{parse:[]}});
     }
     if(i.commandName==='資產調整') {
       if(!i.memberPermissions.has(PermissionFlagsBits.Administrator)) throw new Error('只有管理員可以使用');
