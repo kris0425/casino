@@ -1,7 +1,6 @@
 const indexUrl='https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw&json=1&delay=0';
 const cacheMs=15_000;
 const maxQuoteAgeMs=90_000;
-const maxShares=1000;
 const feeBps=50;
 const taipei=new Intl.DateTimeFormat('en-GB',{
   timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',
@@ -99,7 +98,7 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
 
   async function trade({interactionId,guildId,userId,stockId,side,quantity}) {
     const stock=gameStocks.find(entry=>entry.id===stockId);
-    if(!stock||!['buy','sell'].includes(side)||!Number.isSafeInteger(quantity)||quantity<1||quantity>maxShares) {
+    if(!stock||!['buy','sell'].includes(side)||!Number.isSafeInteger(quantity)||quantity<1) {
       throw new Error('股票或交易股數無效');
     }
     await refresh();
@@ -118,13 +117,16 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
       const owned=holding.get(guildId,userId,stockId)??{quantity:0,total_cost:0};
       const nextQuantity=owned.quantity+(side==='buy'?quantity:-quantity);
       if(nextQuantity<0) throw new Error('持有股數不足');
-      if(nextQuantity>maxShares) throw new Error('同一檔最多持有 1,000 股');
-      const price=prices[stockId],gross=price*quantity;
-      if(!Number.isSafeInteger(gross)||gross>1_000_000_000) throw new Error('交易金額超出範圍');
-      const fee=Math.ceil(gross*feeBps/10000);
-      const amount=side==='buy'?gross+fee:gross-fee;
-      const costSold=side==='sell'?Math.floor(owned.total_cost*quantity/owned.quantity):0;
+      if(!Number.isSafeInteger(nextQuantity)) throw new Error('股數超出系統可精確記錄的範圍');
+      const price=prices[stockId];
+      if(!Number.isSafeInteger(price)||price<=0) throw new Error('目前股價無法精確結算');
+      const gross=BigInt(price)*BigInt(quantity);
+      const feeAmount=(gross*BigInt(feeBps)+9999n)/10000n;
+      const fee=Number(feeAmount);
+      const amount=Number(side==='buy'?gross+feeAmount:gross-feeAmount);
+      const costSold=side==='sell'?Number(BigInt(owned.total_cost)*BigInt(quantity)/BigInt(owned.quantity)):0;
       const nextCost=side==='buy'?owned.total_cost+amount:owned.total_cost-costSold;
+      if(!Number.isSafeInteger(amount)||!Number.isSafeInteger(nextCost)) throw new Error('交易金額超出系統可精確記錄的範圍');
       const realized=side==='sell'?amount-costSold:null;
       const ledgerKind=side==='buy'?'stock_buy':'stock_sell';
       const balance=changeBalance(guildId,userId,side==='buy'?-amount:amount,ledgerKind,userId,

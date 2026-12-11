@@ -8556,7 +8556,7 @@ function stockOrderOptions(command) {
   return command
     .addStringOption(option=>option.setName('股票').setDescription('選擇虛擬股票').setRequired(true)
       .addChoices(...gameStocks.map(stock=>({name:`${stock.id}｜${stock.name}`,value:stock.id}))))
-    .addIntegerOption(option=>option.setName('股數').setDescription('輸入 1–1,000 股').setRequired(true).setMinValue(1).setMaxValue(1000));
+    .addIntegerOption(option=>option.setName('股數').setDescription('輸入要交易的股數').setRequired(true).setMinValue(1));
 }
 const commands = [
   new SlashCommandBuilder().setName('投資').setDescription('使用遊戲金幣交易三檔虛擬股票')
