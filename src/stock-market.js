@@ -16,7 +16,10 @@ const taipei=new Intl.DateTimeFormat('en-GB',{
 export const gameStocks=[
   {id:'VC01',name:'潮稜航運',sector:'航運物流',issuePrice:1000,sensitivity:0.55},
   {id:'VC02',name:'砌雲能源',sector:'能源基建',issuePrice:1600,sensitivity:1},
-  {id:'VC03',name:'璃脈運算',sector:'運算科技',issuePrice:2400,sensitivity:1.7}
+  {id:'VC03',name:'璃脈運算',sector:'運算科技',issuePrice:2400,sensitivity:1.7},
+  {id:'VC04',name:'霧鉚工造',sector:'精密製造',issuePrice:1300,sensitivity:0.75},
+  {id:'VC05',name:'澄弦生醫',sector:'生技醫療',issuePrice:1900,sensitivity:1.25},
+  {id:'VC06',name:'稜絮光網',sector:'光纖通訊',issuePrice:2200,sensitivity:1.45}
 ];
 
 function marketClock(ms) {
@@ -25,7 +28,10 @@ function marketClock(ms) {
   const businessDay=!['Sat','Sun'].includes(weekday);
   const session=businessDay&&minutes>=540&&minutes<810?'day':
     (businessDay&&minutes>=900||weekday!=='Mon'&&weekday!=='Sun'&&minutes<300)?'night':'closed';
-  return {date:year+month+day,session};
+  const tradingDate=session==='night'&&minutes<300
+    ? new Date(ms+3*60*60*1000).toISOString().slice(0,10).replaceAll('-','')
+    : year+month+day;
+  return {date:year+month+day,session,sessionKey:`${tradingDate}-${session}`};
 }
 
 function readIndex(body,now) {
@@ -72,6 +78,15 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
       quantity INTEGER NOT NULL CHECK(quantity>0), total_cost INTEGER NOT NULL CHECK(total_cost>=0),
       PRIMARY KEY(guild_id,user_id,stock_id)
     );
+    CREATE TABLE IF NOT EXISTS game_stock_session_lots (
+      guild_id TEXT NOT NULL, user_id TEXT NOT NULL, stock_id TEXT NOT NULL,
+      session_key TEXT NOT NULL, quantity INTEGER NOT NULL,
+      PRIMARY KEY(guild_id,user_id,stock_id)
+    );
+    CREATE TABLE IF NOT EXISTS game_stock_day_trades (
+      interaction_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      session_key TEXT NOT NULL, stock_id TEXT NOT NULL, quantity INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS game_stock_trades (
       interaction_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
       stock_id TEXT NOT NULL, side TEXT NOT NULL, quantity INTEGER NOT NULL,
@@ -96,6 +111,17 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
   const deleteHolding=db.prepare('DELETE FROM game_stock_holdings WHERE guild_id=? AND user_id=? AND stock_id=?');
   const tradeById=db.prepare('SELECT * FROM game_stock_trades WHERE interaction_id=?');
   const recordTrade=db.prepare('INSERT INTO game_stock_trades VALUES(?,?,?,?,?,?,?,?,?,?,?,?)');
+  const sessionLot=db.prepare('SELECT quantity FROM game_stock_session_lots WHERE guild_id=? AND user_id=? AND stock_id=? AND session_key=?');
+  const saveLot=db.prepare(`
+    INSERT INTO game_stock_session_lots VALUES(?,?,?,?,?)
+    ON CONFLICT(guild_id,user_id,stock_id) DO UPDATE SET session_key=excluded.session_key,quantity=excluded.quantity
+  `);
+  const storeDayTrade=db.prepare('INSERT INTO game_stock_day_trades VALUES(?,?,?,?,?,?)');
+  const dayQuantity=db.prepare('SELECT quantity FROM game_stock_day_trades WHERE interaction_id=?');
+  const daySummary=db.prepare(`
+    SELECT stock_id,SUM(quantity) AS quantity FROM game_stock_day_trades
+    WHERE guild_id=? AND user_id=? AND session_key=? GROUP BY stock_id ORDER BY stock_id
+  `);
   const feeds={day:{refreshAfter:0,pending:null},night:{refreshAfter:0,pending:null}};
 
   function refresh() {
@@ -128,7 +154,7 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
   function snapshot(ms) {
     const session=marketClock(ms),quote=state.get();
     const tradable=Boolean(quote&&quote.source===session.session&&quote.trade_date===session.date&&ms-quote.quoted_at<=maxQuoteAgeMs);
-    return {quote,tradable,session:session.session,prices:Object.fromEntries(gameStocks.map(stock=>[
+    return {quote,tradable,session:session.session,sessionKey:session.sessionKey,prices:Object.fromEntries(gameStocks.map(stock=>[
       stock.id,quote?Math.max(1,Math.round(stock.issuePrice*(quote.last_index/quote.base_index)**stock.sensitivity)):null
     ]))};
   }
@@ -152,9 +178,9 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
           throw new Error('這筆交易已處理');
         }
         db.exec('COMMIT');
-        return existing;
+        return {...existing,dayQuantity:dayQuantity.get(interactionId)?.quantity??0};
       }
-      const {prices,quote,tradable,session}=snapshot(now());
+      const {prices,quote,tradable,session,sessionKey}=snapshot(now());
       if(!tradable) throw new Error(session==='closed'
         ?'目前休市。台北時間日盤 09:00–13:30，夜盤 15:00–隔日 05:00'
         :`暫無足夠新的${session==='night'?'夜盤':'日盤'}行情，交易暫停`);
@@ -178,7 +204,11 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
       if(nextQuantity) updateHolding.run(guildId,userId,stockId,nextQuantity,nextCost);
       else deleteHolding.run(guildId,userId,stockId);
       recordTrade.run(interactionId,guildId,userId,stockId,side,quantity,price,fee,amount,balance,realized,quote.quoted_at);
-      const result=tradeById.get(interactionId);
+      const openedThisSession=sessionLot.get(guildId,userId,stockId,sessionKey)?.quantity??0;
+      const intraday=side==='sell'?Math.max(0,quantity-(owned.quantity-openedThisSession)):0;
+      saveLot.run(guildId,userId,stockId,sessionKey,side==='buy'?openedThisSession+quantity:openedThisSession-intraday);
+      if(intraday) storeDayTrade.run(interactionId,guildId,userId,sessionKey,stockId,intraday);
+      const result={...tradeById.get(interactionId),dayQuantity:intraday};
       db.exec('COMMIT');
       return result;
     } catch(error) {
@@ -187,5 +217,5 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
     }
   }
 
-  return {market,trade,holdings:(g,u)=>holdings.all(g,u)};
+  return {market,trade,holdings:(g,u)=>holdings.all(g,u),daySummary:(g,u,key)=>daySummary.all(g,u,key)};
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createStockMarket } from '../src/stock-market.js';
+import { createGameFutures } from '../src/game-futures.js';
 
 function fixture() {
   const db=new DatabaseSync(':memory:');
@@ -79,4 +80,58 @@ test('a previous session quote cannot fill an order',async()=>{
   await assert.rejects(market.trade({...order,quantity:1,interactionId:'stale'}),/行情/);
   setTime('2026-12-14T09:30:00+08:00');
   await assert.rejects(market.trade({...order,quantity:1,interactionId:'missing'}),/行情/);
+});
+
+test('FIFO separates carryover sales and recognizes night trades across midnight',async()=>{
+  const {market,setTime,futures}=fixture();
+  await market.trade({...order,quantity:2,interactionId:'carry'});
+  setTime('2026-12-11T15:00:05+08:00');
+  futures();
+  await market.trade({...order,quantity:3,interactionId:'night-open'});
+  setTime('2026-12-12T00:00:15+08:00');
+  futures({time:'000010'});
+  const sale=await market.trade({...order,side:'sell',quantity:4,interactionId:'night-close'});
+  assert.equal(sale.dayQuantity,2);
+  const snapshot=await market.market();
+  assert.equal(snapshot.sessionKey,'20261211-night');
+  assert.equal(market.daySummary('g','u',snapshot.sessionKey)[0].quantity,2);
+});
+
+test('futures settle long, short, expiry and exhausted margin atomically',async()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE accounts(user_id TEXT PRIMARY KEY,balance INTEGER NOT NULL); INSERT INTO accounts VALUES(\'u\',100000),(\'s\',100000)');
+  let now=10,price=1000,tradable=true,fail=false;
+  const move=(g,u,delta)=>{
+    const current=db.prepare('SELECT balance FROM accounts WHERE user_id=?').get(u).balance;
+    if(current+delta<0) throw Error('insufficient funds');
+    db.prepare('UPDATE accounts SET balance=? WHERE user_id=?').run(current+delta,u);
+    if(fail) throw Error('forced');
+  };
+  const stocks={market:async()=>({prices:{VC02:price},tradable})};
+  const futures=createGameFutures(db,stocks,move,{now:()=>now});
+  const order={id:'long',guildId:'g',userId:'u',side:'long',contracts:2};
+  assert.equal((await futures.open(order)).margin,20000);
+  assert.equal((await futures.open(order)).margin,20000);
+  await assert.rejects(futures.open({...order,id:'second'}),/未平倉/);
+  await futures.open({...order,id:'short',userId:'s',side:'short',contracts:1});
+  price=1100;
+  fail=true;
+  await assert.rejects(futures.close('g','u'),/forced/);
+  assert.ok(futures.position('g','u'));
+  fail=false;
+  assert.equal((await futures.close('g','u')).pnl,2000);
+  assert.equal((await futures.close('g','s')).pnl,-1000);
+  await futures.open({...order,id:'short-stop',userId:'s',side:'short',contracts:1});
+  price=2300;
+  await futures.sweep();
+  assert.equal(futures.position('g','s'),undefined);
+  assert.equal(db.prepare("SELECT pnl FROM game_futures_positions WHERE id='short-stop'").get().pnl,-11000);
+  await futures.open({...order,id:'expiry',contracts:1});
+  now+=7*24*60*60*1000;
+  tradable=false;
+  await futures.sweep();
+  assert.ok(futures.position('g','u'));
+  tradable=true;
+  await futures.sweep();
+  assert.equal(db.prepare("SELECT close_reason FROM game_futures_positions WHERE id='expiry'").get().close_reason,'到期結算');
 });
