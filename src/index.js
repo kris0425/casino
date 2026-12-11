@@ -11016,9 +11016,11 @@ async function handleInteraction(i) {
       const action=i.options.getSubcommand();
       await i.deferReply({ephemeral:true});
       if(action==='行情'||action==='持股') {
-        const {quote,prices,tradable,sessionOpen}=await stockMarket.market();
-        const status=tradable?'可交易':sessionOpen?'等待今日有效行情':'休市';
-        const quoteStatus=quote?`加權指數：${quote.last_index.toLocaleString('zh-TW')}｜資料 <t:${Math.floor(quote.quoted_at/1000)}:R>`:'尚無可用指數資料';
+        const {quote,prices,tradable,session}=await stockMarket.market();
+        const sessionLabel=session==='night'?'夜盤':'日盤';
+        const status=session==='closed'?'休市':`${sessionLabel}｜${tradable?'可交易':'等待有效行情'}`;
+        const sourceLabel=quote?.source==='night'?'夜盤・臺指期近月':'日盤・加權指數';
+        const quoteStatus=quote?`${sourceLabel}：${quote.source_value.toLocaleString('zh-TW')}｜資料 <t:${Math.floor(quote.quoted_at/1000)}:R>`:'尚無可用指數資料';
         const positions=new Map(stockMarket.holdings(g,u).map(row=>[row.stock_id,row]));
         const rows=gameStocks.flatMap(stock=>{
           const label=`**${stock.id}｜${stock.name}**`;

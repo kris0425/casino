@@ -1,4 +1,10 @@
 const indexUrl='https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw&json=1&delay=0';
+const futuresUrl='https://mis.taifex.com.tw/futures/api/getQuoteList';
+const futuresPage='https://mis.taifex.com.tw/futures/AfterHoursSession/EquityIndices/FuturesDomestic';
+const futuresQuery=JSON.stringify({
+  MarketType:'1',SymbolType:'F',KindID:'1',CID:'',ExpireMonth:'',
+  RowSize:'全部',PageNo:'1',SortColumn:'',AscDesc:'A'
+});
 const cacheMs=15_000;
 const maxQuoteAgeMs=90_000;
 const feeBps=50;
@@ -16,7 +22,10 @@ export const gameStocks=[
 function marketClock(ms) {
   const {year,month,day,weekday,hour,minute}=Object.fromEntries(taipei.formatToParts(ms).map(({type,value})=>[type,value]));
   const minutes=Number(hour)*60+Number(minute);
-  return {date:year+month+day,open:!['Sat','Sun'].includes(weekday)&&minutes>=540&&minutes<810};
+  const businessDay=!['Sat','Sun'].includes(weekday);
+  const session=businessDay&&minutes>=540&&minutes<810?'day':
+    (businessDay&&minutes>=900||weekday!=='Mon'&&weekday!=='Sun'&&minutes<300)?'night':'closed';
+  return {date:year+month+day,session};
 }
 
 function readIndex(body,now) {
@@ -25,14 +34,38 @@ function readIndex(body,now) {
   if(body?.rtcode!=='0000'||!(index>0&&Number.isFinite(index))||!Number.isSafeInteger(time)||time<=0||time>now+5000||marketClock(time).date!==date) {
     throw new Error('證交所行情暫時無法使用');
   }
-  return {index,time,date};
+  return {index,baseIndex:index,time,date,source:'day',sourceValue:index};
+}
+
+function readFutures(body,now) {
+  const rows=body?.RtData?.QuoteList;
+  if(body?.RtCode!=='0'||!Array.isArray(rows)) throw new Error('期交所行情暫時無法使用');
+  const spot=rows.find(row=>row.SymbolID==='TXF-P');
+  const contract=rows.find(row=>/^TXF[A-L]\d-M$/.test(row.SymbolID)&&Number(row.CTotalVolume)>0);
+  const last=Number(contract?.CLastPrice),opening=Number(contract?.COpenPrice),close=Number(spot?.CRefPrice);
+  const match=/^(\d{4})(\d{2})(\d{2})$/.exec(contract?.CDate);
+  const clock=/^(\d{2})(\d{2})(\d{2})$/.exec(contract?.CTime);
+  if(![last,opening,close].every(value=>Number.isFinite(value)&&value>0)||!match||!clock) {
+    throw new Error('期交所尚未提供有效夜盤行情');
+  }
+  const [,year,month,day]=match,[,hour,minute,second]=clock;
+  let time=Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}+08:00`);
+  // The feed can retain the evening's date after midnight.
+  if(Number(hour)<5&&now-time>=24*60*60*1000-5000) time+=24*60*60*1000;
+  const eveningDate=marketClock(Number(hour)<5?time-5*60*60*1000:time).date;
+  if(!Number.isFinite(time)||time>now+5000||now-time>maxQuoteAgeMs||
+     marketClock(time).session!=='night'||![eveningDate,marketClock(time).date].includes(spot.CDate)) {
+    throw new Error('期交所夜盤行情尚未更新');
+  }
+  return {index:close*last/opening,baseIndex:close,time,date:marketClock(time).date,source:'night',sourceValue:last};
 }
 
 export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}={}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS game_stock_index (
       id INTEGER PRIMARY KEY CHECK(id=1), base_index REAL NOT NULL,
-      last_index REAL NOT NULL, quoted_at INTEGER NOT NULL, trade_date TEXT NOT NULL
+      last_index REAL NOT NULL, quoted_at INTEGER NOT NULL, trade_date TEXT NOT NULL,
+      source TEXT NOT NULL, source_value REAL NOT NULL
     );
     CREATE TABLE IF NOT EXISTS game_stock_holdings (
       guild_id TEXT NOT NULL, user_id TEXT NOT NULL, stock_id TEXT NOT NULL,
@@ -48,9 +81,10 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
   `);
   const state=db.prepare('SELECT * FROM game_stock_index WHERE id=1');
   const updateIndex=db.prepare(`
-    INSERT INTO game_stock_index VALUES(1,?,?,?,?)
+    INSERT INTO game_stock_index VALUES(1,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET last_index=excluded.last_index,
-      quoted_at=excluded.quoted_at, trade_date=excluded.trade_date
+      quoted_at=excluded.quoted_at, trade_date=excluded.trade_date,
+      source=excluded.source, source_value=excluded.source_value
     WHERE excluded.quoted_at>game_stock_index.quoted_at
   `);
   const holding=db.prepare('SELECT quantity,total_cost FROM game_stock_holdings WHERE guild_id=? AND user_id=? AND stock_id=?');
@@ -62,31 +96,39 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
   const deleteHolding=db.prepare('DELETE FROM game_stock_holdings WHERE guild_id=? AND user_id=? AND stock_id=?');
   const tradeById=db.prepare('SELECT * FROM game_stock_trades WHERE interaction_id=?');
   const recordTrade=db.prepare('INSERT INTO game_stock_trades VALUES(?,?,?,?,?,?,?,?,?,?,?,?)');
-  let refreshAfter=0,pending=null;
+  const feeds={day:{refreshAfter:0,pending:null},night:{refreshAfter:0,pending:null}};
 
   function refresh() {
-    if(pending) return pending;
-    if(now()<refreshAfter) return Promise.resolve();
-    pending=Promise.resolve().then(async()=>{
+    const night=marketClock(now()).session==='night';
+    const feed=feeds[night?'night':'day'];
+    if(feed.pending) return feed.pending;
+    if(now()<feed.refreshAfter) return Promise.resolve();
+    feed.pending=Promise.resolve().then(async()=>{
       try {
-        const response=await request(indexUrl,{signal:AbortSignal.timeout(4500)});
+        const options={signal:AbortSignal.timeout(4500)};
+        if(night) Object.assign(options,{
+          method:'POST',body:futuresQuery,
+          headers:{'Content-Type':'application/json',Referer:futuresPage}
+        });
+        const response=await request(night?futuresUrl:indexUrl,options);
         if(!response.ok) throw new Error('行情 API 回應失敗');
-        const quote=readIndex(await response.json(),now());
-        updateIndex.run(quote.index,quote.index,quote.time,quote.date);
+        const body=await response.json();
+        const quote=night?readFutures(body,now()):readIndex(body,now());
+        updateIndex.run(quote.baseIndex,quote.index,quote.time,quote.date,quote.source,quote.sourceValue);
       } catch(error) {
-        console.warn('虛擬股市行情更新失敗：'+error.message);
+        console.warn(`虛擬股市${night?'夜盤':'日盤'}行情更新失敗：${error.message}`);
       } finally {
-        refreshAfter=now()+cacheMs;
-        pending=null;
+        feed.refreshAfter=now()+cacheMs;
+        feed.pending=null;
       }
     });
-    return pending;
+    return feed.pending;
   }
 
   function snapshot(ms) {
     const session=marketClock(ms),quote=state.get();
-    const tradable=Boolean(session.open&&quote&&quote.trade_date===session.date&&ms-quote.quoted_at<=maxQuoteAgeMs);
-    return {quote,tradable,sessionOpen:session.open,prices:Object.fromEntries(gameStocks.map(stock=>[
+    const tradable=Boolean(quote&&quote.source===session.session&&quote.trade_date===session.date&&ms-quote.quoted_at<=maxQuoteAgeMs);
+    return {quote,tradable,session:session.session,prices:Object.fromEntries(gameStocks.map(stock=>[
       stock.id,quote?Math.max(1,Math.round(stock.issuePrice*(quote.last_index/quote.base_index)**stock.sensitivity)):null
     ]))};
   }
@@ -112,8 +154,10 @@ export function createStockMarket(db,changeBalance,{request=fetch,now=Date.now}=
         db.exec('COMMIT');
         return existing;
       }
-      const {prices,quote,tradable,sessionOpen}=snapshot(now());
-      if(!tradable) throw new Error(sessionOpen?'暫無足夠新的今日台股行情，交易暫停':'目前休市。一般交易時段為台北時間 09:00–13:30');
+      const {prices,quote,tradable,session}=snapshot(now());
+      if(!tradable) throw new Error(session==='closed'
+        ?'目前休市。台北時間日盤 09:00–13:30，夜盤 15:00–隔日 05:00'
+        :`暫無足夠新的${session==='night'?'夜盤':'日盤'}行情，交易暫停`);
       const owned=holding.get(guildId,userId,stockId)??{quantity:0,total_cost:0};
       const nextQuantity=owned.quantity+(side==='buy'?quantity:-quantity);
       if(nextQuantity<0) throw new Error('持有股數不足');
