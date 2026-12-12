@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +43,7 @@ def glow_frame(image: Image.Image, strength: float) -> Image.Image:
     for radius in range(150, 8, -8):
         falloff = 1 - radius / 150
         alpha = round(70 * strength * falloff)
-        color = (255, 190 + round(55 * falloff), 70, alpha)
+        color = (120 + round(100 * falloff), 150, 255, alpha)
         draw.ellipse(
             (
                 center[0] - radius,
@@ -80,11 +80,11 @@ def main() -> None:
     for strength in (0.25, 0.48, 0.72, 1.0):
         add(glow_frame(base, strength), 95)
 
-    white = Image.new("RGB", SIZE, "white")
-    add(Image.blend(opened, white, 0.22), 75)
-    add(Image.blend(opened, white, 0.62), 80)
-    add(Image.blend(opened, white, 0.88), 90)
-    add(Image.blend(opened, white, 0.35), 110)
+    flash = Image.new("RGB", SIZE, (117, 209, 255))
+    add(Image.blend(opened, flash, 0.22), 75)
+    add(Image.blend(opened, flash, 0.62), 80)
+    add(Image.blend(opened, flash, 0.88), 90)
+    add(Image.blend(opened, flash, 0.35), 110)
     add(opened, 950)
 
     frames[0].save(

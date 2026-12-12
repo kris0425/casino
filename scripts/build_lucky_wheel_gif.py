@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import math
-from collections import deque
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 
 
 RESAMPLING = getattr(Image, "Resampling", Image)
@@ -12,9 +11,9 @@ PALETTE_ADAPTIVE = getattr(getattr(Image, "Palette", Image), "ADAPTIVE")
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "tmp" / "imagegen" / "lucky_wheel_chroma.png"
 OUTPUT_DIR = ROOT / "assets" / "lucky_wheel"
-DISC_OUTPUT = OUTPUT_DIR / "wheel_disc.png"
+DISC_SOURCE = OUTPUT_DIR / "wheel_disc.png"
+BACKGROUND_SOURCE = OUTPUT_DIR / "wheel_cabinet.png"
 GIF_OUTPUTS = {
     "car": OUTPUT_DIR / "lucky_wheel_car.gif",
     "gold": OUTPUT_DIR / "lucky_wheel_gold.gif",
@@ -35,94 +34,6 @@ STOP_TURNS = {
 }
 
 
-def edge_connected_chroma(source: Image.Image) -> Image.Image:
-    """Remove only chroma pixels connected to the canvas edge.
-
-    The source wheel intentionally contains purple prize wedges. A global
-    chroma-key operation would damage those wedges, so the mask is flood-filled
-    from the outer border and cannot cross the wheel's closed gold rim.
-    """
-
-    rgba = source.convert("RGBA")
-    width, height = rgba.size
-    pixels = rgba.load()
-    corner_samples = [
-        pixels[0, 0][:3],
-        pixels[width - 1, 0][:3],
-        pixels[0, height - 1][:3],
-        pixels[width - 1, height - 1][:3],
-    ]
-    key = tuple(sum(sample[channel] for sample in corner_samples) // 4 for channel in range(3))
-    threshold_sq = 145 * 145
-
-    def is_key(x: int, y: int) -> bool:
-        red, green, blue, _ = pixels[x, y]
-        return (
-            (red - key[0]) ** 2
-            + (green - key[1]) ** 2
-            + (blue - key[2]) ** 2
-            <= threshold_sq
-        )
-
-    queue: deque[tuple[int, int]] = deque()
-    visited = bytearray(width * height)
-
-    def enqueue(x: int, y: int) -> None:
-        index = y * width + x
-        if not visited[index] and is_key(x, y):
-            visited[index] = 1
-            queue.append((x, y))
-
-    for x in range(width):
-        enqueue(x, 0)
-        enqueue(x, height - 1)
-    for y in range(height):
-        enqueue(0, y)
-        enqueue(width - 1, y)
-
-    while queue:
-        x, y = queue.popleft()
-        if x:
-            enqueue(x - 1, y)
-        if x + 1 < width:
-            enqueue(x + 1, y)
-        if y:
-            enqueue(x, y - 1)
-        if y + 1 < height:
-            enqueue(x, y + 1)
-
-    alpha = Image.new("L", (width, height), 255)
-    alpha_pixels = alpha.load()
-    for index, marked in enumerate(visited):
-        if marked:
-            alpha_pixels[index % width, index // width] = 0
-
-    rgba.putalpha(alpha)
-    bbox = rgba.getbbox()
-    if not bbox:
-        raise RuntimeError("Chroma removal erased the complete wheel")
-    return rgba.crop(bbox)
-
-
-def radial_background() -> Image.Image:
-    image = Image.new("RGBA", (CANVAS_SIZE, CANVAS_SIZE), (4, 8, 24, 255))
-    pixels = image.load()
-    center_x = CANVAS_SIZE / 2
-    center_y = CANVAS_SIZE / 2 + 12
-    radius = CANVAS_SIZE * 0.72
-    for y in range(CANVAS_SIZE):
-        for x in range(CANVAS_SIZE):
-            distance = min(1.0, math.hypot(x - center_x, y - center_y) / radius)
-            glow = (1.0 - distance) ** 2
-            pixels[x, y] = (
-                int(4 + 18 * glow),
-                int(8 + 8 * glow),
-                int(24 + 32 * glow),
-                255,
-            )
-    return image
-
-
 def draw_frame(
     frame_index: int,
     disc: Image.Image,
@@ -138,11 +49,11 @@ def draw_frame(
     draw = ImageDraw.Draw(frame, "RGBA")
     center = (CANVAS_SIZE // 2, CANVAS_SIZE // 2 + 13)
 
-    # Casino cabinet rings and chasing bulbs.
+    # Neon cabinet rings and chasing bulbs.
     for width, color, radius in [
-        (18, (49, 26, 7, 255), 227),
-        (8, (245, 178, 43, 255), 218),
-        (3, (255, 236, 148, 255), 211),
+        (18, (46, 16, 80, 255), 227),
+        (8, (246, 41, 201, 255), 218),
+        (3, (57, 241, 255, 255), 211),
     ]:
         draw.ellipse(
             (
@@ -162,8 +73,8 @@ def draw_frame(
         y = center[1] + math.sin(theta) * bulb_radius
         hot = (index - frame_index * 2) % 8 in (0, 1)
         if hot:
-            draw.ellipse((x - 9, y - 9, x + 9, y + 9), fill=(255, 184, 35, 55))
-        color = (255, 247, 186, 255) if hot else (139, 75, 18, 255)
+            draw.ellipse((x - 9, y - 9, x + 9, y + 9), fill=(255, 39, 200, 68))
+        color = (130, 251, 255, 255) if hot else (89, 32, 133, 255)
         draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=color)
 
     position = (
@@ -181,8 +92,8 @@ def draw_frame(
             (pointer_x + 25, 17),
             (pointer_x, 71),
         ],
-        fill=(75, 30, 6, 255),
-        outline=(255, 220, 105, 255),
+        fill=(31, 18, 58, 255),
+        outline=(135, 245, 255, 255),
     )
     draw.polygon(
         [
@@ -190,13 +101,13 @@ def draw_frame(
             (pointer_x + 15, 23),
             (pointer_x, 60),
         ],
-        fill=(236, 44, 67, 255),
+        fill=(241, 44, 176, 255),
     )
 
     # The last few frames flash to sell the final stop.
     if frame_index >= FRAME_COUNT - 4:
         flash = (frame_index - (FRAME_COUNT - 4) + 1) / 4
-        overlay = Image.new("RGBA", frame.size, (255, 220, 90, int(35 * flash)))
+        overlay = Image.new("RGBA", frame.size, (181, 81, 255, int(27 * flash)))
         frame = Image.alpha_composite(frame, overlay)
         frame = ImageEnhance.Contrast(frame).enhance(1.0 + 0.08 * flash)
 
@@ -204,22 +115,16 @@ def draw_frame(
 
 
 def main() -> None:
-    if not SOURCE.exists():
-        raise FileNotFoundError(f"Missing generated wheel source: {SOURCE}")
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    transparent_disc = edge_connected_chroma(Image.open(SOURCE))
-    transparent_disc.save(DISC_OUTPUT, optimize=True)
-
-    disc = transparent_disc.resize((DISC_SIZE, DISC_SIZE), RESAMPLING.LANCZOS)
-    background = radial_background()
+    with Image.open(DISC_SOURCE) as source:
+        disc = source.convert("RGBA").resize((DISC_SIZE, DISC_SIZE), RESAMPLING.LANCZOS)
+    with Image.open(BACKGROUND_SOURCE) as source:
+        background = ImageOps.fit(source.convert("RGBA"), (CANVAS_SIZE, CANVAS_SIZE), RESAMPLING.LANCZOS)
     durations = (
         [55] * 18
         + [70] * 6
         + [95] * 4
         + [130, 170, 220, 300, 420, 650, 900, 1100]
     )
-    print(f"Wrote {DISC_OUTPUT}")
     for result, output in GIF_OUTPUTS.items():
         frames = [
             draw_frame(index, disc, background, STOP_TURNS[result])
