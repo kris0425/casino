@@ -5,9 +5,14 @@ from PIL import Image, ImageDraw, ImageEnhance
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSET_DIR = ROOT / "assets" / "blindbox"
-BASE_PATH = ASSET_DIR / "standard_pack_preview.png"
-OPEN_PATH = ASSET_DIR / "standard_pack_open_keyframe.png"
-OUTPUT_PATH = ASSET_DIR / "standard_pack_opening.gif"
+PACK_PREVIEWS = {
+    "standard": "standard_pack_preview.png",
+    "ford": "ford/ford_pack_preview.jpg",
+    "city": "city_pack_preview.jpg",
+    "street": "street_pack_preview.jpg",
+    "jdm": "jdm_pack_preview.jpg",
+    "supercar": "supercar_pack_preview.jpg",
+}
 SIZE = (640, 480)
 
 
@@ -60,9 +65,14 @@ def quantize(frame: Image.Image) -> Image.Image:
     return frame.quantize(colors=192, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
 
 
-def main() -> None:
-    base = cover(Image.open(BASE_PATH))
-    opened = cover(Image.open(OPEN_PATH))
+def build_pack(pack: str, preview: str) -> None:
+    base_path = ASSET_DIR / preview
+    open_path = base_path.with_name(f"{pack}_pack_open_keyframe.png")
+    output_path = base_path.with_name(f"{pack}_pack_opening.gif")
+    with Image.open(base_path) as source:
+        base = cover(source)
+    with Image.open(open_path) as source:
+        opened = cover(source)
     frames: list[Image.Image] = []
     durations: list[int] = []
 
@@ -88,7 +98,7 @@ def main() -> None:
     add(opened, 950)
 
     frames[0].save(
-        OUTPUT_PATH,
+        output_path,
         save_all=True,
         append_images=frames[1:],
         duration=durations,
@@ -96,8 +106,9 @@ def main() -> None:
         optimize=True,
         disposal=2,
     )
-    print(f"{OUTPUT_PATH} | {OUTPUT_PATH.stat().st_size} bytes | {sum(durations)} ms | {len(frames)} frames")
+    print(f"{output_path} | {output_path.stat().st_size} bytes | {sum(durations)} ms | {len(frames)} frames")
 
 
 if __name__ == "__main__":
-    main()
+    for pack, preview in PACK_PREVIEWS.items():
+        build_pack(pack, preview)
